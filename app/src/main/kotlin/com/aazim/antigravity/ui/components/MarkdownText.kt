@@ -307,15 +307,30 @@ fun MarkdownText(
     lineHeight: TextUnit = 17.sp
 ) {
     val context = LocalContext.current
-    val elements = remember(markdown) { parseMarkdown(markdown) }
-    // A long agent message can parse into thousands of elements; composing
-    // them all in one Column froze the app on open (freeze trace v1.1.5:
-    // MarkdownText regex inside ChatBubble composition). Render a first
-    // chunk and let the user expand.
-    var visibleCount by androidx.compose.runtime.remember(markdown) {
+    // Freeze traces v1.1.5/v1.1.6: main thread stuck in MarkdownText
+    // (regex, then String.substring) inside ChatBubble composition. A
+    // saved agent message can be enormous, so parsing it synchronously in
+    // remember() blocks the first frame no matter how cheap each line is.
+    // Parse off the main thread, and only a bounded slice at a time.
+    // Keyed by length+hash, not the string itself: remember(markdown)
+    // re-compares the whole huge string on every recomposition.
+    val contentKey = remember(markdown.length) { markdown.length to markdown.hashCode() }
+    var visibleChars by remember(contentKey) {
+        androidx.compose.runtime.mutableIntStateOf(20_000)
+    }
+    var visibleCount by remember(contentKey) {
         androidx.compose.runtime.mutableIntStateOf(120)
     }
+    val elements by androidx.compose.runtime.produceState(
+        initialValue = emptyList<MarkdownElement>(),
+        contentKey, visibleChars
+    ) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            parseMarkdown(if (markdown.length > visibleChars) markdown.substring(0, visibleChars) else markdown)
+        }
+    }
     val visibleElements = if (elements.size > visibleCount) elements.subList(0, visibleCount) else elements
+    val hasMore = markdown.length > visibleChars || elements.size > visibleCount
 
     SelectionContainer {
         Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -429,9 +444,21 @@ fun MarkdownText(
                     }
                 }
             }
-            if (elements.size > visibleCount) {
+            if (elements.isEmpty() && markdown.isNotBlank()) {
+                // Parsing on a background thread; show a plain preview so
+                // the bubble is never blank while it runs.
                 Text(
-                    text = "Show more (${elements.size - visibleCount} more sections)",
+                    text = if (markdown.length > 2_000) markdown.substring(0, 2_000) + "…" else markdown,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = fontSize,
+                        lineHeight = lineHeight,
+                        color = textColor
+                    )
+                )
+            }
+            if (hasMore) {
+                Text(
+                    text = "Show more",
                     style = MaterialTheme.typography.bodyMedium.copy(
                         fontSize = fontSize,
                         fontWeight = FontWeight.SemiBold,
@@ -439,7 +466,10 @@ fun MarkdownText(
                     ),
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
-                        .clickable { visibleCount += 240 }
+                        .clickable {
+                            visibleCount += 240
+                            visibleChars += 40_000
+                        }
                         .padding(horizontal = 4.dp, vertical = 6.dp)
                 )
             }
