@@ -13,7 +13,15 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Surface
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
@@ -25,6 +33,7 @@ import androidx.compose.ui.draw.blur
 import androidx.compose.ui.unit.dp
 import com.aazim.antigravity.ui.components.DialogBlurState
 import com.aazim.antigravity.ui.components.AppUpdateDialog
+import com.aazim.antigravity.util.BootWatchdog
 import com.aazim.antigravity.util.UpdateChecker
 import com.aazim.antigravity.ui.screens.SplashScreen
 import com.aazim.antigravity.ui.screens.WorkspaceScreen
@@ -42,7 +51,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        BootWatchdog.start(this)
+        BootWatchdog.mark("MainActivity.onCreate")
         viewModel.loadPreferences(this)
+        BootWatchdog.mark("loadPreferences returned")
         enableEdgeToEdge()
 
         setContent {
@@ -92,6 +104,7 @@ class MainActivity : ComponentActivity() {
                                 SplashScreen(
                                     viewModel = viewModel,
                                     onNavigateToChat = {
+                                        BootWatchdog.mark("navigate to WORKSPACE")
                                         currentScreen = AppDestination.WORKSPACE
                                     }
                                 )
@@ -101,6 +114,47 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
+                }
+
+                var pendingTrace by remember {
+                    mutableStateOf(BootWatchdog.pendingTrace(this@MainActivity))
+                }
+                pendingTrace?.let { trace ->
+                    AlertDialog(
+                        onDismissRequest = {
+                            BootWatchdog.clearPendingTrace(this@MainActivity)
+                            pendingTrace = null
+                        },
+                        title = { Text("Freeze trace captured") },
+                        text = {
+                            Column(
+                                modifier = androidx.compose.ui.Modifier
+                                    .heightIn(max = 420.dp)
+                                    .verticalScroll(rememberScrollState())
+                            ) {
+                                Text(
+                                    trace,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                val clipboard = getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                                    as android.content.ClipboardManager
+                                clipboard.setPrimaryClip(
+                                    android.content.ClipData.newPlainText("antigravity-freeze-trace", trace)
+                                )
+                            }) { Text("Copy trace") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = {
+                                BootWatchdog.clearPendingTrace(this@MainActivity)
+                                pendingTrace = null
+                            }) { Text("Dismiss") }
+                        }
+                    )
                 }
 
                 val otaState by viewModel.otaState.collectAsStateWithLifecycle()

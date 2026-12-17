@@ -1,5 +1,6 @@
 package com.aazim.antigravity.viewmodel
 
+import com.aazim.antigravity.util.BootWatchdog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -622,9 +623,14 @@ class AntigravityViewModel : ViewModel() {
         // refreshes skills, rules, token stats and the catalogue, so the
         // old refreshRules + refreshSkills + refreshPlugins trio was doing
         // the same scans three times.
-        refreshPermissions(context)
-        refreshPlugins(context)
-        refreshMcpServers(context)
+        // Deferred: plugin/skill/catalogue scans are not needed for the
+        // first frame and compete with workspace composition for CPU.
+        viewModelScope.launch(Dispatchers.IO) {
+            kotlinx.coroutines.delay(2_500L)
+            refreshPermissions(context)
+            refreshPlugins(context)
+            refreshMcpServers(context)
+        }
         viewModelScope.launch(Dispatchers.IO) {
             refreshAuthState(context)
             loadProjects(context)
@@ -3984,6 +3990,7 @@ This app runs on an Android phone. Commands you run live in a session that ends 
             mutableSetupProgress.value = 0.05f
             loadPreferences(context)
 
+            BootWatchdog.mark("bootEngine start")
             mutableBootStatusText.value = "Checking Linux userspace bootstrap..."
             addLog("Boot", "Checking Linux userspace installation...")
 
@@ -4005,6 +4012,7 @@ This app runs on an Android phone. Commands you run live in a session that ends 
                 return@launch
             }
 
+            BootWatchdog.mark("installIfNeeded done")
             mutableSetupProgress.value = 1.0f
             mutableBootStatusText.value = "Antigravity ready"
             addLog("Boot", "Antigravity ready")
@@ -4013,9 +4021,18 @@ This app runs on an Android phone. Commands you run live in a session that ends 
             // Navigate first, then start the core service. The old order
             // (service + fixed 1s delay, then navigate) left the splash
             // sitting on "Antigravity ready" while the service spun up.
+            BootWatchdog.mark("calling onReady")
             onReady()
+            BootWatchdog.mark("onReady returned, starting core service")
             addLog("Boot", "Launching CoreServerService (port 45158 & 45161)...")
-            startCoreService(context)
+            // Let the workspace draw its first frames before the service
+            // and daemon spin up on the main thread.
+            viewModelScope.launch(Dispatchers.IO) {
+                kotlinx.coroutines.delay(1_500L)
+                BootWatchdog.mark("starting core service (deferred)")
+                startCoreService(context)
+                BootWatchdog.mark("startCoreService returned")
+            }
         }
     }
 
