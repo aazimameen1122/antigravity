@@ -103,6 +103,12 @@ fun SplashScreen(
 
     var pendingStorageLaunch by remember { mutableStateOf(false) }
 
+    // A failed boot must be retryable: without this reset the Retry
+    // button silently did nothing because hasTriggeredBoot stayed true.
+    LaunchedEffect(bootError) {
+        if (bootError != null) hasTriggeredBoot = false
+    }
+
     fun triggerEngineBoot() {
         if (!hasTriggeredBoot && PermissionHelper.hasStoragePermission(context)) {
             hasTriggeredBoot = true

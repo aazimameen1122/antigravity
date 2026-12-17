@@ -5,6 +5,7 @@ import android.os.Environment
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
+import com.aazim.antigravity.BuildConfig
 import com.aazim.antigravity.oauth.OAuthManager
 import com.aazim.antigravity.util.AppLogger
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +36,16 @@ object BootstrapInstaller {
     private const val MARKER_FILE = ".installed"
     private const val ERROR_LOG_FILE = "bootstrap_error.log"
 
+    // Version code whose overlay/tools were last deployed into the prefix.
+    // When it matches the running APK, boot takes the fast path and skips
+    // the overlay extract + permission/shebang/patch scans that used to run
+    // on every launch and starve the UI thread (ANR on the splash screen).
+    private const val OVERLAY_VERSION_FILE = ".overlay-version"
+
+    // Stamp of the agy/libc files last scanned by patchGlibcResolvConf,
+    // so the multi-megabyte binary scans only repeat when a file changes.
+    private const val GLIBC_PATCH_STAMP_FILE = ".glibc-patch-stamp"
+
     @Volatile
     var lastError: String? = null
 
@@ -63,6 +74,7 @@ object BootstrapInstaller {
 
     suspend fun installIfNeeded(
         context: Context,
+        forceRefresh: Boolean = false,
         onProgress: (step: String, progress: Float) -> Unit
     ): Boolean = withContext(Dispatchers.IO) {
         val filesDir = context.filesDir
@@ -70,10 +82,23 @@ object BootstrapInstaller {
         val engine = engineDir(context)
 
         if (isInstalled(context)) {
-            AppLogger.d("Boot", "Linux userspace and engine verified")
+            val deployedVersion = File(prefix, OVERLAY_VERSION_FILE)
+                .takeIf { it.isFile }
+                ?.let { try { it.readText().trim().toIntOrNull() } catch (e: Exception) { null } }
+            val keyFilesOk = listOf("bin/agy-daemon", "bin/pkg", "bin/agy", "etc/hosts")
+                .all { File(prefix, it).exists() }
+            if (!forceRefresh && deployedVersion == BuildConfig.VERSION_CODE && keyFilesOk) {
+                // Fast path: this APK version already deployed its overlay
+                // and tools. Re-extracting and re-scanning on every launch
+                // is what froze the splash screen.
+                AppLogger.d("Boot", "Linux userspace and engine verified (fast path)")
+                return@withContext true
+            }
+            AppLogger.d("Boot", "Refreshing overlay and tools for v${BuildConfig.VERSION_NAME}")
             ensurePermissions(context)
             deployOverlayAndTools(context, prefix, engine)
             createAgyWrapper(filesDir, prefix, engine)
+            writeOverlayVersion(prefix)
             return@withContext true
         }
 
@@ -108,6 +133,7 @@ object BootstrapInstaller {
             File(prefix, MARKER_FILE).writeText(
                 "installed=true\ntimestamp=${System.currentTimeMillis()}\narch=aarch64\n"
             )
+            writeOverlayVersion(prefix)
 
             val errFile = getErrorLogFile(context)
             if (errFile.exists()) errFile.delete()
@@ -136,6 +162,14 @@ object BootstrapInstaller {
             } catch (e: Exception) {}
 
             false
+        }
+    }
+
+    private fun writeOverlayVersion(prefix: File) {
+        try {
+            File(prefix, OVERLAY_VERSION_FILE).writeText(BuildConfig.VERSION_CODE.toString())
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed writing overlay version marker: ${e.message}")
         }
     }
 
@@ -720,6 +754,27 @@ object BootstrapInstaller {
             }
         } catch (e: Exception) {}
 
+        // The binary scans below walk the whole agy engine and libc byte by
+        // byte. They only need to run when one of those files actually
+        // changed (install / core update), not on every boot.
+        val stampFile = File(filesDir, GLIBC_PATCH_STAMP_FILE)
+        val scanTargets = listOf(
+            File(engineDir, "bin/agy"),
+            File(engineDir, "glibc/lib/libc.so.6"),
+            File(engineDir, "lib/libc.so.6"),
+            File(filesDir, "runtime/lib/libc.so.6"),
+            File(filesDir, "tmp/engine/glibc/lib/libc.so.6")
+        ).filter { it.isFile }
+        fun currentStamp(): String = scanTargets.joinToString(";") {
+            "${it.absolutePath}|${it.length()}|${it.lastModified()}"
+        }
+        val storedStamp = try {
+            if (stampFile.isFile) stampFile.readText().trim() else null
+        } catch (e: Exception) { null }
+        if (storedStamp != null && storedStamp == currentStamp()) {
+            return
+        }
+
         val agyBin = File(engineDir, "bin/agy")
         if (agyBin.isFile) {
             try {
@@ -780,6 +835,11 @@ object BootstrapInstaller {
                 Log.w(TAG, "Failed patching ${libcFile.absolutePath}: ${e.message}")
             }
         }
+
+        // Record the post-patch state so the next boot can skip the scans.
+        try {
+            stampFile.writeText(currentStamp())
+        } catch (e: Exception) {}
     }
 
     private fun patchFileInPlace(file: File, target: ByteArray, replacement: ByteArray, replaceAll: Boolean): Boolean {

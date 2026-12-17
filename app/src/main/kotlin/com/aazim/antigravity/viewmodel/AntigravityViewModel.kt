@@ -524,7 +524,14 @@ class AntigravityViewModel : ViewModel() {
     private val mutablePermissionState = MutableStateFlow(PermissionGrantsState())
     val permissionState: StateFlow<PermissionGrantsState> = mutablePermissionState.asStateFlow()
 
+    @Volatile
+    private var preferencesLoaded = false
+
     fun loadPreferences(context: Context) {
+        // Called from MainActivity.onCreate and again from bootEngine; the
+        // second call used to redo every file read on the main thread.
+        if (preferencesLoaded) return
+        preferencesLoaded = true
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val themeName = prefs.getString(KEY_THEME_MODE, ThemeMode.SYSTEM.name) ?: ThemeMode.SYSTEM.name
         val themeMode = try { ThemeMode.valueOf(themeName) } catch (e: Exception) { ThemeMode.SYSTEM }
@@ -608,14 +615,21 @@ class AntigravityViewModel : ViewModel() {
             mutableUserPicture.value = cachedPicture
         }
 
-        refreshAuthState(context)
+        // Everything below touches disk (OAuth token files, the saved
+        // conversation JSON, project folders). It used to run synchronously
+        // on the main thread during onCreate, which is an ANR waiting to
+        // happen once the conversation history grows. refreshPlugins also
+        // refreshes skills, rules, token stats and the catalogue, so the
+        // old refreshRules + refreshSkills + refreshPlugins trio was doing
+        // the same scans three times.
         refreshPermissions(context)
-        refreshRules(context)
-        refreshSkills(context)
         refreshPlugins(context)
         refreshMcpServers(context)
-        loadProjects(context)
-        loadConversationHistory(context)
+        viewModelScope.launch(Dispatchers.IO) {
+            refreshAuthState(context)
+            loadProjects(context)
+            loadConversationHistory(context)
+        }
     }
 
     fun refreshAuthState(context: Context) {
@@ -1099,7 +1113,15 @@ class AntigravityViewModel : ViewModel() {
 
     val otaState = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
 
+    @Volatile
+    private var lastOtaCheckMs = 0L
+
     fun checkForOtaUpdates(context: Context, isManualCheck: Boolean = false) {
+        // Resume + chat-open both trigger this; don't hit the network on
+        // every single resume.
+        val now = System.currentTimeMillis()
+        if (!isManualCheck && now - lastOtaCheckMs < 15 * 60 * 1000L) return
+        lastOtaCheckMs = now
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val pInfo = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
@@ -3941,17 +3963,31 @@ This app runs on an Android phone. Commands you run live in a session that ends 
         )
     }
 
-    fun bootEngine(context: Context, onReady: () -> Unit) {
-        viewModelScope.launch {
+    private var bootJob: Job? = null
+
+    @Volatile
+    private var bootCompleted = false
+
+    fun bootEngine(context: Context, forceRefresh: Boolean = false, onReady: () -> Unit) {
+        // Splash can trigger boot from three places (LaunchedEffect,
+        // ON_RESUME, permission launcher). Without this guard two boots
+        // could extract/scan over each other.
+        if (bootJob?.isActive == true) return
+        if (bootCompleted && !forceRefresh) {
+            onReady()
+            return
+        }
+        bootJob = viewModelScope.launch {
             mutableIsBooting.value = true
             mutableBootError.value = null
+            mutableBootErrorDetail.value = null
             mutableSetupProgress.value = 0.05f
             loadPreferences(context)
 
             mutableBootStatusText.value = "Checking Linux userspace bootstrap..."
             addLog("Boot", "Checking Linux userspace installation...")
 
-            val installOk = BootstrapInstaller.installIfNeeded(context) { step, progress ->
+            val installOk = BootstrapInstaller.installIfNeeded(context, forceRefresh) { step, progress ->
                 mutableBootStatusText.value = step
                 mutableSetupProgress.value = progress
                 addLog("Setup", step)
@@ -3965,20 +4001,21 @@ This app runs on an Android phone. Commands you run live in a session that ends 
                 mutableBootErrorDetail.value = detail
                 addLog("Boot", "Bootstrap installation failed: $detail", isError = true)
                 mutableIsBooting.value = false
+                bootCompleted = false
                 return@launch
             }
 
-            mutableSetupProgress.value = 0.90f
-            mutableBootStatusText.value = "Starting Antigravity Core Service..."
-            addLog("Boot", "Launching CoreServerService (port 45158 & 45161)...")
-            startCoreService(context)
-
-            delay(1000)
             mutableSetupProgress.value = 1.0f
             mutableBootStatusText.value = "Antigravity ready"
             addLog("Boot", "Antigravity ready")
             mutableIsBooting.value = false
+            bootCompleted = true
+            // Navigate first, then start the core service. The old order
+            // (service + fixed 1s delay, then navigate) left the splash
+            // sitting on "Antigravity ready" while the service spun up.
             onReady()
+            addLog("Boot", "Launching CoreServerService (port 45158 & 45161)...")
+            startCoreService(context)
         }
     }
 
@@ -4041,6 +4078,14 @@ This app runs on an Android phone. Commands you run live in a session that ends 
     fun onActivityResume(context: Context) {
         checkForCoreEngineUpdate(context)
         checkForOtaUpdates(context)
+        // Token import/email/picture are file reads; they used to run on
+        // the main thread on every resume.
+        viewModelScope.launch(Dispatchers.IO) {
+            handleResumeAuthCheck(context)
+        }
+    }
+
+    private fun handleResumeAuthCheck(context: Context) {
         OAuthManager.checkAndImportExistingToken(context)
         val email = OAuthManager.getUserEmail(context)
         if (email != null && email != mutableUserEmail.value) {

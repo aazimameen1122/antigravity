@@ -3830,7 +3830,7 @@ fun DeveloperSettingsPage(
 
                     OutlinedButton(
                         onClick = {
-                            viewModel.bootEngine(context) {}
+                            viewModel.bootEngine(context, forceRefresh = true) {}
                         },
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.fillMaxWidth()
