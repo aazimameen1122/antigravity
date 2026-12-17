@@ -32,6 +32,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -63,11 +65,35 @@ sealed class MarkdownElement {
     data class Paragraph(val text: String) : MarkdownElement()
 }
 
-private val BULLET_REGEX = Regex("""^[-*+]\s+(.*)$""")
-private val NUM_REGEX = Regex("""^(\d+)\.\s+(.*)$""")
-private val BULLET_PREFIX_REGEX = Regex("""^[-*+]\s+""")
-private val NUM_PREFIX_REGEX = Regex("""^\d+\.\s+""")
-private val INLINE_TOKEN_REGEX = Regex("""(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\([^)]+\))""")
+// Possessive quantifiers (++): the old [^*]+ form backtracks
+// catastrophically on long agent output full of unmatched * and `,
+// which froze the main thread in ICU regex (freeze trace, v1.1.5).
+private val INLINE_TOKEN_REGEX = Regex("""(`[^`]++`|\*\*[^*]++\*\*|\*[^*]++\*|\[[^\]]++\]\([^)]++\))""")
+
+// Manual line classification. The old code created a regex Matcher for
+// every line of every message during composition; on a long conversation
+// that alone saturated the main thread (MatcherNative.groupCountImpl was
+// the top frame of the captured freeze trace).
+private fun bulletText(trimmed: String): String? {
+    if (trimmed.length < 3) return null
+    val first = trimmed[0]
+    if (first != '-' && first != '*' && first != '+') return null
+    if (!trimmed[1].isWhitespace()) return null
+    return trimmed.substring(2).trimStart().ifEmpty { null }
+}
+
+private fun numberedText(trimmed: String): Pair<String, String>? {
+    var i = 0
+    while (i < trimmed.length && trimmed[i].isDigit()) i++
+    if (i == 0 || i + 2 >= trimmed.length) return null
+    if (trimmed[i] != '.' || !trimmed[i + 1].isWhitespace()) return null
+    val text = trimmed.substring(i + 2).trimStart()
+    if (text.isEmpty()) return null
+    return trimmed.substring(0, i) to text
+}
+
+private fun isListLine(trimmed: String): Boolean =
+    bulletText(trimmed) != null || numberedText(trimmed) != null
 
 fun parseMarkdown(content: String): List<MarkdownElement> {
     val elements = mutableListOf<MarkdownElement>()
@@ -116,19 +142,16 @@ fun parseMarkdown(content: String): List<MarkdownElement> {
             continue
         }
 
-        val bulletMatch = BULLET_REGEX.find(trimmed)
-        if (bulletMatch != null) {
-            val text = bulletMatch.groupValues[1]
-            elements.add(MarkdownElement.ListItem("•", text))
+        val bullet = bulletText(trimmed)
+        if (bullet != null) {
+            elements.add(MarkdownElement.ListItem("•", bullet))
             i++
             continue
         }
 
-        val numMatch = NUM_REGEX.find(trimmed)
-        if (numMatch != null) {
-            val num = numMatch.groupValues[1]
-            val text = numMatch.groupValues[2]
-            elements.add(MarkdownElement.ListItem("$num.", text))
+        val numbered = numberedText(trimmed)
+        if (numbered != null) {
+            elements.add(MarkdownElement.ListItem("${numbered.first}.", numbered.second))
             i++
             continue
         }
@@ -147,8 +170,7 @@ fun parseMarkdown(content: String): List<MarkdownElement> {
                 curTrim.startsWith("#") ||
                 curTrim.startsWith(">") ||
                 curTrim == "---" ||
-                BULLET_PREFIX_REGEX.containsMatchIn(curTrim) ||
-                NUM_PREFIX_REGEX.containsMatchIn(curTrim)
+                isListLine(curTrim)
             ) {
                 break
             }
@@ -168,6 +190,9 @@ fun parseInlineMarkdown(
     codeBgColor: Color = Color(0x2B888888),
     codeTextColor: Color = Color.Unspecified
 ): AnnotatedString {
+    // Very long paragraphs render plain: inline formatting is not worth
+    // seconds of regex work on the main thread.
+    if (text.length > 6_000) return AnnotatedString(text)
     return buildAnnotatedString {
         var cursor = 0
         val matches = INLINE_TOKEN_REGEX.findAll(text)
@@ -283,10 +308,18 @@ fun MarkdownText(
 ) {
     val context = LocalContext.current
     val elements = remember(markdown) { parseMarkdown(markdown) }
+    // A long agent message can parse into thousands of elements; composing
+    // them all in one Column froze the app on open (freeze trace v1.1.5:
+    // MarkdownText regex inside ChatBubble composition). Render a first
+    // chunk and let the user expand.
+    var visibleCount by androidx.compose.runtime.remember(markdown) {
+        androidx.compose.runtime.mutableIntStateOf(120)
+    }
+    val visibleElements = if (elements.size > visibleCount) elements.subList(0, visibleCount) else elements
 
     SelectionContainer {
         Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            elements.forEachIndexed { index, element ->
+            visibleElements.forEachIndexed { index, element ->
                 key(index) {
                     when (element) {
                         is MarkdownElement.Heading -> {
@@ -396,6 +429,20 @@ fun MarkdownText(
                     }
                 }
             }
+            if (elements.size > visibleCount) {
+                Text(
+                    text = "Show more (${elements.size - visibleCount} more sections)",
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = fontSize,
+                        fontWeight = FontWeight.SemiBold,
+                        color = AntigravityBlue
+                    ),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { visibleCount += 240 }
+                        .padding(horizontal = 4.dp, vertical = 6.dp)
+                )
+            }
         }
     }
 }
@@ -452,6 +499,14 @@ fun CodeBlockCard(
                 }
             }
 
+            var codeExpanded by androidx.compose.runtime.remember(code) {
+                androidx.compose.runtime.mutableStateOf(false)
+            }
+            val displayCode = if (!codeExpanded && code.length > 8_000) {
+                code.substring(0, 8_000) + "\n…"
+            } else {
+                code
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -459,11 +514,24 @@ fun CodeBlockCard(
                     .padding(12.dp)
             ) {
                 Text(
-                    text = code,
+                    text = displayCode,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.5.sp,
                     lineHeight = 16.sp,
                     color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+            if (!codeExpanded && code.length > 8_000) {
+                Text(
+                    text = "Show full code (${code.length} chars)",
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        color = AntigravityBlue
+                    ),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { codeExpanded = true }
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
                 )
             }
         }
