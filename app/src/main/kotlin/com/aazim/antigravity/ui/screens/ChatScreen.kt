@@ -1,6 +1,5 @@
 package com.aazim.antigravity.ui.screens
 
-import com.aazim.antigravity.util.BootWatchdog
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -204,12 +203,6 @@ fun ChatScreen(
     }
 
     LaunchedEffect(Unit) {
-        BootWatchdog.mark("ChatScreen first effect")
-        // Non-essential network/process checks wait until the workspace
-        // has drawn and settled; firing them all in the first frame
-        // saturates the CPU exactly while the UI is composing.
-        kotlinx.coroutines.delay(4_000L)
-        BootWatchdog.mark("deferred startup checks")
         viewModel.refreshCliSlashCommands(context)
         viewModel.checkForCoreEngineUpdate(context)
         viewModel.checkForOtaUpdates(context)
